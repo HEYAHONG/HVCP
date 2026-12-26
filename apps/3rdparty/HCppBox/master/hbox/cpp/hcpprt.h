@@ -10,6 +10,7 @@
 #define HCPPRT_H
 #include "hcompiler.h"
 #include "hdefaults.h"
+#include "stdbool.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -20,7 +21,37 @@ extern "C"
  *
  *
  */
-void hcpprt_init();
+void hcpprt_init(void);
+
+/** \brief 初始化是否完成
+ *
+ * \return bool
+ *
+ */
+bool hcpprt_init_done(void);
+
+
+/** \brief hcpprt循环，用户需要较低优先级的任务或者空闲任务中周期性调用此函数以保证内部状态得到正确更新。
+ *
+ *
+ */
+void hcpprt_loop(void);
+
+/** \brief hcpprt循环开始
+ *
+ * \return bool 是否开始
+ *
+ */
+bool hcpprt_loop_begin(void);
+
+
+/** \brief hcpprt循环是否结束
+ *
+ * \return bool 是否结束
+ *
+ */
+bool hcpprt_loop_end(void);
+
 
 #ifdef __cplusplus
 }
@@ -103,13 +134,13 @@ public:
 
 hlock &hcpprt_global_lock();
 
-#ifndef HCPPRT_NO_ATOMIC
+
 /*
 简易自旋锁(不区分加锁顺序),利用原子操作实现,注意:不支持递归,不能被HBox中的应用直接使用
 */
 class hspinlock:public hlock
 {
-    std::atomic_flag m_flag=ATOMIC_FLAG_INIT;
+    hatomic_flag_t m_flag = HATOMIC_FLAG_INIT;
 public:
     hspinlock()
     {
@@ -122,14 +153,14 @@ public:
     {
     }
 
-    //默认为空函数,在实时操作系统中可尝试进行上下文切换(当然那样也不能称之为一般的自旋锁了)
+    //默认为空函数,在实时操作系统中可尝试进行上下文切换(当然那样也不能称之为自旋锁了)
     virtual void spin()
     {
     }
 
     virtual void lock() override
     {
-        while(m_flag.test_and_set())
+        while(hatomic_flag_test_and_set(&m_flag))
         {
             spin();
         }
@@ -137,12 +168,12 @@ public:
 
     virtual void unlock() override
     {
-        m_flag.clear();
+        hatomic_flag_clear(&m_flag);
     }
 
     virtual bool try_lock() override
     {
-        return !m_flag.test_and_set();
+        return !hatomic_flag_test_and_set(&m_flag);
     }
 
 };
@@ -153,11 +184,12 @@ public:
 */
 class hreentrantspinlock:public hlock
 {
-    std::atomic_flag m_flag = ATOMIC_FLAG_INIT;
-    std::atomic_int cnt;
+    hatomic_flag_t m_flag = HATOMIC_FLAG_INIT;
+    hatomic_int_t  cnt;
 public:
-    hreentrantspinlock():cnt(0)
+    hreentrantspinlock()
     {
+        hatomic_int_init(&cnt,0);
     }
     hreentrantspinlock(hreentrantspinlock & oths) = delete;
     hreentrantspinlock(hreentrantspinlock && oths) = delete;
@@ -181,16 +213,16 @@ public:
     {
         if(is_currnet_ownner())
         {
-            cnt++;
+            hatomic_int_fetch_add(&cnt,1);
         }
         else
         {
-            while(m_flag.test_and_set())
+            while(hatomic_flag_test_and_set(&m_flag))
             {
                 spin();
             }
             set_currnet_ownner();
-            cnt++;
+            hatomic_int_fetch_add(&cnt,1);
         }
 
     }
@@ -199,11 +231,12 @@ public:
     {
         if(is_currnet_ownner())
         {
-            cnt--;
-            if(cnt == 0)
+            hatomic_int_fetch_sub(&cnt,1);
+            int value=0;
+            if(hatomic_int_compare_exchange_strong(&cnt,&value,value))
             {
                 clear_currnet_ownner();
-                m_flag.clear();
+                hatomic_flag_clear(&m_flag);
             }
         }
     }
@@ -212,21 +245,20 @@ public:
     {
         if(is_currnet_ownner())
         {
-            cnt++;
+            hatomic_int_fetch_add(&cnt,1);
             return true;
         }
-        bool ret=!m_flag.test_and_set();
+        bool ret=!hatomic_flag_test_and_set(&m_flag);
         if(ret)
         {
             set_currnet_ownner();
-            cnt++;
+            hatomic_int_fetch_add(&cnt,1);
         }
         return ret;
     }
 
 };
 
-#endif // HCPPRT_NO_ATOMIC
 
 /*
 提供类似std::locak_guard的功能
@@ -245,6 +277,25 @@ public:
         m_lock.unlock();
     }
 };
+
+/*
+ * 利用C++运行库进行初始化的入口（仅适用于C++代码）,效果类似GCC的__attribute__((constructor))属性
+ */
+typedef void (*hcpprt_init_entry_t)(void);
+#define HCPPRT_INIT_EXPORT(NAME,ENTRY) \
+    __USED\
+    static class hcpprt_init_##NAME\
+    {\
+        public:\
+        hcpprt_init_##NAME()\
+        {\
+            if((ENTRY)!=NULL)\
+            {\
+                (ENTRY)();\
+            }\
+        }\
+        \
+    } g_hcpprt_init_##NAME
 
 #endif // __cplusplus
 #endif // HCPPRT_H

@@ -6,8 +6,29 @@
  * Copyright: HYH (hyhsystem.cn)
  * License:   MIT
  **************************************************************/
+
+#define HCPPSOCKET_IMPLEMENTATION  1
+
+#if defined(__MINGW32__) || defined(__MINGW64__)
+
+#include "_mingw.h"
+
+/*
+ * 有些api要求vista及更新版本的windows
+ */
+#if !defined(_WIN32_WINNT) || ((_WIN32_WINNT) < (0x0600))
+#undef  _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+
+#endif
+
 #include "HCPPSocket.h"
 #ifdef HCPPSOCKET_HAVE_SOCKET
+#ifdef __CYGWIN__
+void HCPPSocketCygwinHelperStartup();
+void HCPPSocketCygwinHelperCleanup();
+#endif // __CYGWIN__
 static class socket_manager
 {
 public:
@@ -28,12 +49,18 @@ public:
             }
         }
 #endif
+#ifdef __CYGWIN__
+        HCPPSocketCygwinHelperStartup();
+#endif // __CYGWIN__
     }
     ~socket_manager()
     {
 #ifdef WIN32
         WSACleanup();
 #endif
+#ifdef __CYGWIN__
+        HCPPSocketCygwinHelperCleanup();
+#endif // __CYGWIN__
     }
 } g_socket_manager;
 
@@ -42,7 +69,7 @@ void *HCPPSocketInit()
     return &g_socket_manager;
 }
 
-#ifndef WIN32
+#if !defined(WIN32) && !defined(__CYGWIN__)
 int closesocket(SOCKET s)
 {
     return close(s);

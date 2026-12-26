@@ -1,0 +1,65 @@
+# 对应 .github/workflows/ubuntu-android-test.yml
+# 遍历 test/Android 下的 Android 工程，仅构建 release 版本，并把常用 ABI
+# 合并到单个 universal APK，最终打包为 test-android-snapshot.tar.gz 并发布。
+# 发布使用 Gitee 内置的 release@gitee 插件，无需配置 GITEE_TOKEN。
+version: '1.0'
+name: ubuntu-android-test
+displayName: ubuntu android test
+triggers:
+  trigger: auto
+  # 仅在 testing 标签更新时触发，避免每次 Push/PR 都消耗构建额度。
+  push:
+    tags:
+      precise:
+        - testing
+stages:
+  - name: build
+    displayName: 构建
+    strategy: naturally
+    trigger: auto
+    runs-on: ubuntu-latest
+    executor: []
+    steps:
+      - step: execute@docker
+        name: build_android
+        displayName: Android 构建（Ubuntu 26.04）
+        certificate: ''
+        # Gitee Go 访问 Docker Hub 不稳定，使用 DaoCloud 公共镜像加速。
+        image: docker.m.daocloud.io/library/ubuntu:26.04
+        command:
+          - set -e
+          # hrc 在配置阶段用宿主机 g++ 编译 fsgen，需要 build-essential。
+          - bash .workflow/scripts/apt-install.sh build-essential openjdk-17-jdk-headless unzip curl ca-certificates git
+          # 在同一个 bash 进程中完成 SDK 安装和工程构建，保证导出的环境变量有效。
+          # build-android-projects.sh 会把全部 APK 打包为 dist/test-android-snapshot.tar.gz。
+          - bash -c 'set -euo pipefail; . .workflow/scripts/setup-android-sdk.sh; . .workflow/scripts/build-android-projects.sh'
+        artifacts:
+          - name: test-android-snapshot
+            path:
+              - ./dist/test-android-snapshot.tar.gz
+        caches: []
+        notify: []
+        strategy:
+          retry: '0'
+  - name: release
+    displayName: 发布
+    strategy: naturally
+    trigger: auto
+    runs-on: ubuntu-latest
+    executor: []
+    steps:
+      - step: release@gitee
+        name: release_android
+        displayName: 发布 Android 测试包到 Gitee Release
+        releaseName: testing
+        description: .workflow/release-notes.txt
+        tagName: testing
+        upstreamArtifact:
+          - test-android-snapshot
+        assertFiles:
+          - ./dist/test-android-snapshot.tar.gz
+        prerelease: true
+        allowUpdate: true
+        notify: []
+        strategy:
+          retry: '0'

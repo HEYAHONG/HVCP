@@ -6,43 +6,76 @@
  * Copyright: HYH (hyhsystem.cn)
  * License:   MIT
  **************************************************************/
+
+#define HCPPRT_IMPLEMENTATION  1
+
 #include "hcpprt.h"
 #include "hcompiler.h"
 #include "hdefaults.h"
+#include "h3rdparty.h"
+#include "hevent.h"
+#include "hruntime.h"
 
-//CYGWIN当作Windows
-#ifdef __CYGWIN__
-#undef __unix__
-#ifndef WIN32
-#define WIN32 1
-#endif // WIN32
-#endif // __CYGWIN__
+enum
+{
+    HCPPRT_INTERNAL_FLAG_CTOR_INIT_DONE=0,
+    HCPPRT_INTERNAL_FLAG_INIT_DONE,
+    HCPPRT_INTERNAL_FLAG_LOOP_BEGIN,
+    HCPPRT_INTERNAL_FLAG_LOOP_END,
+    HCPPRT_INTERNAL_FLAG_END
+};
+
+static hatomic_int_t hcpprt_internal_flag[(((size_t)HCPPRT_INTERNAL_FLAG_END)+sizeof(hatomic_int_t)*8-1)/(sizeof(hatomic_int_t)*8)]= {0};
+
+static void hcpprt_internal_flag_set(size_t flag)
+{
+    size_t flag_word=flag/(sizeof(hatomic_int_t)*8);
+    size_t flag_bit=flag%(sizeof(hatomic_int_t)*8);
+    if(flag_word < sizeof(hcpprt_internal_flag)/sizeof(hcpprt_internal_flag[0]))
+    {
+        hatomic_int_fetch_or(&hcpprt_internal_flag[flag_word],(1UL << flag_bit));
+    }
+}
+
+static void hcpprt_internal_flag_clear(size_t flag)
+{
+    size_t flag_word=flag/(sizeof(hatomic_int_t)*8);
+    size_t flag_bit=flag%(sizeof(hatomic_int_t)*8);
+    if(flag_word < sizeof(hcpprt_internal_flag)/sizeof(hcpprt_internal_flag[0]))
+    {
+        hatomic_int_fetch_and(&hcpprt_internal_flag[flag_word],(~(1UL << flag_bit)));
+    }
+}
+
+static bool hcpprt_internal_flag_is_set(size_t flag)
+{
+    bool ret=false;
+    size_t flag_word=flag/(sizeof(hatomic_int_t)*8);
+    size_t flag_bit=flag%(sizeof(hatomic_int_t)*8);
+    if(flag_word < sizeof(hcpprt_internal_flag)/sizeof(hcpprt_internal_flag[0]))
+    {
+        ret=(0!=(((unsigned)hatomic_int_load(&hcpprt_internal_flag[flag_word])) & (1UL << flag_bit)));
+    }
+    return ret;
+}
 
 /*
 通过此类判断构造函数是否被执行。
 */
 static class ctors_state
 {
-    int state;
-    int GetMagicNumber()
-    {
-        return 0x5A5AAA55;
-    }
 public:
-    ctors_state():state(0)
+    ctors_state()
     {
-        state=GetMagicNumber();
+        hcpprt_internal_flag_set(HCPPRT_INTERNAL_FLAG_CTOR_INIT_DONE);
     }
     ~ctors_state()
     {
-
+        hcpprt_internal_flag_clear(HCPPRT_INTERNAL_FLAG_CTOR_INIT_DONE);
     }
     bool IsOk()
     {
-        /*
-        当未构造时，内存数据一般不为魔数
-        */
-        return state==GetMagicNumber();
+        return hcpprt_internal_flag_is_set(HCPPRT_INTERNAL_FLAG_CTOR_INIT_DONE);
     }
 } g_ctors_state;
 
@@ -50,7 +83,7 @@ public:
 
 extern "C"
 {
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__ARMCC_VERSION)
     //GCC环境
     typedef void(*ctors_func)();
 #ifdef WIN32
@@ -63,7 +96,7 @@ extern "C"
     //由链接脚本提供
     extern ctors_func __init_array_end[];
 #endif
-#endif // __GNUC__
+#endif
 }
 
 #endif
@@ -74,7 +107,7 @@ static void ctors_execute()
 
     if(!g_ctors_state.IsOk())
     {
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__ARMCC_VERSION)
         /*
         GCC环境中，某些SDK不提供C++构造函数支持，需要手动添加构造函数,需要链接脚本提供___init_array_start与___init_array_end符号。
         */
@@ -93,12 +126,90 @@ static void ctors_execute()
 
 void hcpprt_init()
 {
+    if(hcpprt_internal_flag_is_set(HCPPRT_INTERNAL_FLAG_INIT_DONE))
+    {
+        return;
+    }
+
     /*
-    执行构造函数
-    */
+     * C语言组件初始化(底层部分)
+     */
+    hruntime_init_lowlevel();
+
+    /*
+     * 系统循环
+     */
+    {
+        heventslots_t *slots_loop=heventslots_get_slots_from_table(HEVENTSLOTS_SYSTEM_SLOTS_LOOP);
+        if(slots_loop==NULL)
+        {
+#ifndef HCPPRT_SYSTEM_LOOP_NO_AUTOINIT
+            heventslots_set_slots_to_table(HEVENTSLOTS_SYSTEM_SLOTS_LOOP,NULL);
+#endif // HCPPRT_SYSTEM_LOOP_NO_AUTOINIT
+        }
+    }
+
+    /*
+     * 工作队列
+     */
+    {
+        heventloop_t *loop_workqueue=heventloop_get_loop_from_table(HEVENTLOOP_SYSTEM_LOOP_WORKQUEUE);
+        if(loop_workqueue==NULL)
+        {
+#ifndef HCPPRT_SYSTEM_WORKQUEUE_NO_AUTOINIT
+            heventloop_set_loop_to_table(HEVENTLOOP_SYSTEM_LOOP_WORKQUEUE,NULL);
+#endif // HCPPRT_SYSTEM_WORKQUEUE_NO_AUTOINIT
+        }
+    }
+
+    /*
+     * 执行构造函数
+     */
     ctors_execute();
+
+    /*
+     * C语言组件初始化
+     */
+    hruntime_init();
+
+    /*
+     * 设置执行标志
+     */
+    hcpprt_internal_flag_set(HCPPRT_INTERNAL_FLAG_INIT_DONE);
 }
 
+bool hcpprt_init_done()
+{
+    return hcpprt_internal_flag_is_set(HCPPRT_INTERNAL_FLAG_INIT_DONE);
+}
+
+void hcpprt_loop(void)
+{
+    //若未初始化则执行初始化
+    if(!hcpprt_internal_flag_is_set(HCPPRT_INTERNAL_FLAG_INIT_DONE))
+    {
+        hcpprt_init();
+    }
+
+    hcpprt_internal_flag_clear(HCPPRT_INTERNAL_FLAG_LOOP_END);
+    hcpprt_internal_flag_set(HCPPRT_INTERNAL_FLAG_LOOP_BEGIN);
+
+    //C语言组件循环
+    hruntime_loop();
+
+    hcpprt_internal_flag_clear(HCPPRT_INTERNAL_FLAG_LOOP_BEGIN);
+    hcpprt_internal_flag_set(HCPPRT_INTERNAL_FLAG_LOOP_END);
+}
+
+bool hcpprt_loop_begin(void)
+{
+    return hcpprt_internal_flag_is_set(HCPPRT_INTERNAL_FLAG_LOOP_BEGIN);
+}
+
+bool hcpprt_loop_end(void)
+{
+    return hcpprt_internal_flag_is_set(HCPPRT_INTERNAL_FLAG_LOOP_END);
+}
 
 #ifndef HCPPRT_NO_NEW_AND_DELETE_OVERRIDE
 
@@ -113,17 +224,27 @@ void *operator new[](size_t size)
     return hdefaults_malloc(size,NULL);
 }
 
-void operator delete(void *ptr)
+#ifdef _GLIBCXX_USE_NOEXCEPT
+#define DELETE_USE_NOEXCEPT  _GLIBCXX_USE_NOEXCEPT
+#endif // _GLIBCXX_USE_NOEXCEPT
+
 #ifdef __clang__
-throw()
+#ifndef DELETE_USE_NOEXCEPT
+#define DELETE_USE_NOEXCEPT throw()
+#endif // DELETE_USE_NOEXCEPT
+#endif
+
+void operator delete(void *ptr)
+#ifdef DELETE_USE_NOEXCEPT
+DELETE_USE_NOEXCEPT
 #endif
 {
     hdefaults_free(ptr,NULL);
 }
 
 void operator delete[](void *ptr)
-#ifdef __clang__
-throw()
+#ifdef DELETE_USE_NOEXCEPT
+DELETE_USE_NOEXCEPT
 #endif
 {
     hdefaults_free(ptr,NULL);

@@ -1,0 +1,68 @@
+# 对应 .gitea/workflows/ubuntu-cmake-native-hplatformbox.yml
+# Gitee Go 自带的 build@gcc 环境较旧（Ubuntu 22.04，RISC-V 工具链不支持
+# zicsr 扩展），这里改用 Docker 拉取最新 Ubuntu 镜像构建 hplatformbox 固件。
+# 发布使用 Gitee 内置的 release@gitee 插件，无需配置 GITEE_TOKEN。
+version: '1.0'
+name: ubuntu-cmake-native-hplatformbox
+displayName: ubuntu cmake native hplatformbox test
+triggers:
+  trigger: auto
+  # 仅在 testing 标签更新时触发，避免每次 Push/PR 都消耗构建额度。
+  push:
+    tags:
+      precise:
+        - testing
+stages:
+  - name: build
+    displayName: 构建
+    strategy: naturally
+    trigger: auto
+    runs-on: ubuntu-latest
+    executor: []
+    steps:
+      - step: execute@docker
+        name: build_hplatformbox
+        displayName: 构建 hplatformbox（Ubuntu 26.04）
+        certificate: ''
+        # Gitee Go 访问 Docker Hub 不稳定，使用 DaoCloud 公共镜像加速。
+        image: docker.m.daocloud.io/library/ubuntu:26.04
+        command:
+          - set -e
+          - bash .workflow/scripts/apt-install.sh build-essential cmake ca-certificates git sdcc gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf autoconf automake libtool libtool-bin gperf bison flex texinfo help2man libncurses-dev python3-dev gawk wget curl bzip2 xz-utils unzip patch file gettext pkg-config rsync meson ninja-build
+          - bash .workflow/scripts/build-moxie-toolchain.sh
+          - export PATH="/opt/moxie-unknown-elf/bin:$PATH"
+          - export MOXIE_TOOLCHAIN="/opt/moxie-unknown-elf/bin"
+          - riscv64-unknown-elf-gcc -specs=picolibcpp.specs --version
+          - cmake -B build -DCMAKE_BUILD_TYPE=Release test
+          - cmake --build build --config Release -t hplatformbox
+          - rm -f hplatformbox-snapshot.tar.gz && tar -C build -czf hplatformbox-snapshot.tar.gz hplatformbox
+        artifacts:
+          - name: hplatformbox-release
+            path:
+              - ./hplatformbox-snapshot.tar.gz
+        caches: []
+        notify: []
+        strategy:
+          retry: '0'
+  - name: release
+    displayName: 发布
+    strategy: naturally
+    trigger: auto
+    runs-on: ubuntu-latest
+    executor: []
+    steps:
+      - step: release@gitee
+        name: release_hplatformbox
+        displayName: 发布 hplatformbox 到 Gitee Release
+        releaseName: testing
+        description: .workflow/release-notes.txt
+        tagName: testing
+        upstreamArtifact:
+          - hplatformbox-release
+        assertFiles:
+          - ./hplatformbox-snapshot.tar.gz
+        prerelease: true
+        allowUpdate: true
+        notify: []
+        strategy:
+          retry: '0'
