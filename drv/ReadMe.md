@@ -29,23 +29,25 @@ Windows下虚拟串口驱动。
 # 目录说明
 
 - [prebuilt](prebuilt):预构建的二进制文件，包括需要用到的工具、DDK的redist包中的文件及由源代码编译的驱动文件
+- [prebuilt/cert](prebuilt/cert):测试签名证书、自签名及安装脚本
 - [HVCPDriver](HVCPDriver):驱动源代码
 
 # 驱动安装
 
-由于驱动未签名，故而64位操作系统需要先进入高级启动关闭驱动强制签名(安装完成后不再需要保持此模式)。
+驱动使用自签名测试证书签名，需在支持测试签名的环境中安装（如开启 Windows Test Signing）。
 
 驱动跟操作系统的架构需要一一对应，不可混用。
 
 ## 安装
 
-见驱动目录下的install.cmd,在具有管理员权限的cmd执行该脚本即可成功,每执行成功一次将产生一个虚拟串口。
+使用预构建的驱动时，以管理员身份运行 `prebuilt\cert\install.cmd`，脚本会导入测试证书并按系统架构安装驱动；每执行成功一次将产生一个虚拟串口。
+
+从源码重新构建后，将新生成的 DLL、INF 放入对应架构的 prebuilt 目录，运行 `prebuilt\cert\selfsign.cmd` 重新签名后再安装。
 
 注意:
 
-- 一定要使用管理员权限的cmd，进入install.cmd所在目录后再运行install.cmd,再某些高版本windows中直接运行install.cmd可能不能正确安装。
+- 一定要使用管理员权限的cmd。
 - 若仅是简单测试，可在虚拟机中安装windows xp及windows 7的32位版本(i386)进行测试。
-- 使用新版驱动时，请按源码重新构建，并用新生成的 DLL、INF 替换 prebuilt 中的对应文件。
 
 ## 卸载
 

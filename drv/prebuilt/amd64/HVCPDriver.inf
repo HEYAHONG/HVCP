@@ -8,7 +8,7 @@ Class=Ports
 ClassGuid={4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider=%MSFTUMDF%
 CatalogFile=WUDF.cat
-DriverVer=10/12/2024,6.1.7600.16385
+DriverVer=12/26/2026,6.1.7600.16385
 
 [Manufacturer]
 %MSFTUMDF%=Microsoft,NTAMD64
@@ -75,4 +75,3 @@ MSFTUMDF="HYH"
 MediaDescription="HVCPDriver Installation Media"
 WudfRdDisplayName="HYH"
 HVCPDriverDeviceName="HVCPDriver Device"
-
