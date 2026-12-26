@@ -1,67 +1,53 @@
 #pragma once
 
 #include "internal.h"
-#include "time.h"
 
 #define DATA_BUFFER_SIZE 1024
-#define MAX_OPEN_HANDLE_QUANTITY 32
 
 
-#define CTL_CODE( DeviceType, Function, Method, Access ) (                 \
-    ((DeviceType) << 16) | ((Access) << 14) | ((Function) << 2) | (Method) \
-)
+//
+// Cleanup context stored on each opened file object (not used as I/O identity).
+// I/O callbacks use RequestorProcessId; cleanup uses this PID to decrement the open count.
+//
+typedef struct _HVCP_FILE_CONTEXT
+{
+    ULONG ProcessId;
+} HVCP_FILE_CONTEXT, *PHVCP_FILE_CONTEXT;
 
-class CMyQueueHandle:
-    public IObjectCleanup,
-    public CUnknown
+
+//
+// Member: one (CMyDevice*, PID) pair. Multiple open handles of the same process on the
+// same serial port share one member object (one read queue and one shared receive ring).
+// The receive ring lives in the cross-process mapping (see shared.h); this object owns
+// the local manual read queue and the shared-slot identity.
+//
+class CMyQueueHandle : public CUnknown
 {
 public:
-    LONG64  pid;
-    time_t last_read;
-    CRingBuffer    m_RingBuffer;
-    CMyQueueHandle():
-        pid(-1),
-        last_read(0)
-    {
 
-    }
-    ~CMyQueueHandle()
-    {
+    LIST_ENTRY  m_ListEntry;
 
-    }
-    HRESULT Initialize()
+    ULONG       m_ProcessId;
+
+    ULONG       m_OpenCount;
+
+    ULONG       m_SharedSlot;
+
+    ULONGLONG   m_SharedGeneration;
+
+    CMyDevice   *m_Device;
+
+    IWDFIoQueue *m_FxReadQueue;
+
+    BOOL        m_Removed;
+
+    CMyQueueHandle(__in CMyDevice *pDevice,__in ULONG ProcessId,__in IWDFIoQueue *pReadQueue);
+
+    virtual ~CMyQueueHandle(VOID);
+
+    HRESULT Initialize(VOID)
     {
-        return m_RingBuffer.Initialize(DATA_BUFFER_SIZE);
-    }
-    virtual VOID STDMETHODCALLTYPE OnCleanup(__in IWDFObject *pWdfObject)
-    {
-        if(pWdfObject!=NULL)
-        {
-            pid=-1;
-        }
-    }
-    virtual ULONG STDMETHODCALLTYPE AddRef(VOID)
-    {
-        return CUnknown::AddRef();
-    }
-    __drv_arg(this, __drv_freesMem(object))
-    virtual ULONG STDMETHODCALLTYPE Release(VOID)
-    {
-        return CUnknown::Release();
-    }
-    virtual HRESULT STDMETHODCALLTYPE QueryInterface(__in REFIID InterfaceId,__out PVOID *Object)
-    {
-        HRESULT hr=S_OK;
-        if(IsEqualIID(InterfaceId, __uuidof(IObjectCleanup)))
-        {
-            hr=S_OK;
-            (*Object)=static_cast<IObjectCleanup*>(this);
-        }
-        else
-        {
-            hr=CUnknown::QueryInterface(InterfaceId, Object);
-        }
-        return hr;
+        return S_OK;
     }
 };
 
@@ -71,20 +57,15 @@ class CMyQueue :
     public IQueueCallbackDeviceIoControl,
     public IQueueCallbackRead,
     public IQueueCallbackWrite,
-    public IFileCallbackCleanup,
     public CUnknown
 {
 
     IWDFIoQueue    *m_FxQueue;
-    IWDFIoQueue    *m_FxReadQueue;
-    CMyQueueHandle Handle[MAX_OPEN_HANDLE_QUANTITY];
-
 
     PCMyDevice     m_Device;
 
     CMyQueue(CMyDevice *pDevice) :
-        m_FxQueue(NULL),
-        m_FxReadQueue(NULL)
+        m_FxQueue(NULL)
     {
         WUDF_TEST_DRIVER_ASSERT(pDevice);
         pDevice->AddRef();
@@ -94,33 +75,6 @@ class CMyQueue :
     virtual ~CMyQueue();
 
     HRESULT Initialize(__in IWDFDevice *FxDevice);
-
-    VOID CMyQueue::ProcessWriteBytes(__in_bcount(Length) PUCHAR Characters,__in SIZE_T Length,__in ULONG pid);
-
-    CMyQueueHandle * GetHandleByPid(ULONG pid)
-    {
-        CMyQueueHandle * default_handle=&Handle[0];
-        for(int i=0; i<sizeof(Handle)/sizeof(Handle[0]); i++)
-        {
-            if(Handle[i].pid==pid)
-            {
-                return &Handle[i];
-            }
-            if(Handle[i].pid==-1)
-            {
-                Handle[i].pid=pid;
-                return &Handle[i];
-            }
-            else
-            {
-                if(default_handle->last_read > Handle[i].last_read)
-                {
-                    default_handle= &Handle[i];
-                }
-            }
-        }
-        return default_handle;
-    }
 
 public:
 
@@ -155,11 +109,6 @@ public:
         AddRef();
         return static_cast<IQueueCallbackWrite *>(this);
     }
-    IFileCallbackCleanup * QueryIFileCallbackCleanup(VOID)
-    {
-        AddRef();
-        return static_cast<IFileCallbackCleanup *>(this);
-    }
 
 
     virtual ULONG STDMETHODCALLTYPE AddRef(VOID)
@@ -180,6 +129,4 @@ public:
     virtual VOID STDMETHODCALLTYPE OnDeviceIoControl(__in IWDFIoQueue *pWdfQueue,__in IWDFIoRequest *pWdfRequest,__in ULONG ControlCode,__in SIZE_T InputBufferSizeInBytes,__in SIZE_T OutputBufferSizeInBytes);
     virtual VOID STDMETHODCALLTYPE OnWrite(__in IWDFIoQueue *pWdfQueue,__in IWDFIoRequest *pWdfRequest,__in SIZE_T NumOfBytesToWrite);
     virtual VOID STDMETHODCALLTYPE OnRead(__in IWDFIoQueue *pWdfQueue,__in IWDFIoRequest *pWdfRequest,__in SIZE_T NumOfBytesToRead);
-    virtual VOID STDMETHODCALLTYPE OnCleanupFile(__in IWDFFile *pWdfFileObject);
 };
-

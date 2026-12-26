@@ -7,8 +7,10 @@ DEFINE_GUID(GUID_DEVINTERFACE_MODEM,0x2c7089aa, 0x2e0e,0x11d1,0xb1, 0x14, 0x00, 
 #define SYMBOLIC_LINK_NAME_PREFIX   L"\\DosDevices\\Global\\"
 
 
-class CMyDevice :public CUnknown,public IObjectCleanup
+class CMyDevice :public CUnknown,public IObjectCleanup,public IFileCallbackCleanup
 {
+    friend class CMyHub;
+
 private:
 
     IWDFDevice *m_FxDevice;
@@ -31,6 +33,22 @@ private:
 
     PWCHAR m_PdoName;
 
+    ULONG m_Group;
+
+    BOOL m_MultipleOpen;
+
+    BOOL m_RegisteredInHub;
+
+    ULONG m_PortSlot;
+
+    ULONGLONG m_PortGeneration;
+
+    HANDLE m_hPortEvent;
+
+    HANDLE m_hStopEvent;
+
+    HANDLE m_hWorkerThread;
+
 private:
 
     CMyDevice(VOID) :
@@ -42,7 +60,15 @@ private:
         m_ValidDataMask(0),
         m_CreatedLegacyHardwareKey(FALSE),
         m_LegacyHardwarePropertyStore(NULL),
-        m_PdoName(NULL)
+        m_PdoName(NULL),
+        m_Group(0),
+        m_MultipleOpen(TRUE),
+        m_RegisteredInHub(FALSE),
+        m_PortSlot(0),
+        m_PortGeneration(0),
+        m_hPortEvent(NULL),
+        m_hStopEvent(NULL),
+        m_hWorkerThread(NULL)
     {
         ZeroMemory(&m_Timeouts, sizeof(SERIAL_TIMEOUTS));
     }
@@ -50,6 +76,12 @@ private:
     HRESULT Initialize(__in IWDFDriver *FxDriver,__in IWDFDeviceInitialize *FxDeviceInit);
 
     HRESULT CMyDevice::GetPdoName(__out WCHAR **PdoName);
+
+    HRESULT StartWorker(VOID);
+
+    VOID StopWorker(VOID);
+
+    static DWORD WINAPI WorkerThreadProc(__in PVOID pContext);
 public:
 
     static HRESULT CreateInstance(__in IWDFDriver *FxDriver,__in IWDFDeviceInitialize *FxDeviceInit,__out PCMyDevice *Device);
@@ -76,7 +108,15 @@ public:
         return static_cast<IObjectCleanup *>(this);
     }
 
+    IFileCallbackCleanup * QueryIFileCallbackCleanup(VOID)
+    {
+        AddRef();
+        return static_cast<IFileCallbackCleanup *>(this);
+    }
+
     virtual void STDMETHODCALLTYPE OnCleanup(IWDFObject*  pWdfObject);
+
+    virtual VOID STDMETHODCALLTYPE OnCleanupFile(__in IWDFFile *pWdfFileObject);
 
 
     ULONG GetBaudRate(VOID)
@@ -118,6 +158,34 @@ public:
     VOID GetTimeouts(__out SERIAL_TIMEOUTS *Timeouts)
     {
         *Timeouts = m_Timeouts;;
+    }
+
+    IWDFDevice * GetFxDevice(VOID)
+    {
+        return m_FxDevice;
+    }
+
+    //
+    // Group/multiple-open properties are accessed only while holding CMyHub's lock.
+    //
+    ULONG GetGroup(VOID)
+    {
+        return m_Group;
+    }
+
+    VOID SetGroup(__in ULONG Group)
+    {
+        m_Group = Group;
+    }
+
+    BOOL IsMultipleOpen(VOID)
+    {
+        return m_MultipleOpen;
+    }
+
+    VOID SetMultipleOpen(__in BOOL MultipleOpen)
+    {
+        m_MultipleOpen = MultipleOpen;
     }
 
 };

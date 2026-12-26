@@ -7,6 +7,8 @@
 #include <strsafe.h>
 #include <intsafe.h>
 
+#include "..\..\lib\HVCPControl.h"
+
 
 #include "wudfddi.h"
 
@@ -18,6 +20,7 @@ typedef class CMyDriver    *PCMyDriver;
 typedef class CMyDevice    *PCMyDevice;
 typedef class CMyQueue     *PCMyQueue;
 typedef class CRingBuffer  *PCMyRingBuffer;
+typedef class CMyHub       *PCMyHub;
 
 
 #ifndef ARRAY_SIZE
@@ -84,5 +87,6 @@ VOID WdfTestNoReturn(VOID)
 #include "device.h"
 #include "ringbuffer.h"
 #include "queue.h"
+#include "shared.h"
+#include "hub.h"
 #include "serial.h"
-

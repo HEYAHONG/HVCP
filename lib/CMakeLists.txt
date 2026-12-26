@@ -30,7 +30,7 @@ endif()
 target_link_libraries(${PROJECT_NAME} setupapi cfgmgr32 ole32)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 include(GNUInstallDirs)
-install(FILES HVCP.h
+install(FILES HVCP.h HVCPControl.h
          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 set(PROJECT_EXPORT_TARGETS ${PROJECT_NAME})
 set(PROJECT_EXPORT_NAME ${PROJECT_NAME})
@@ -89,3 +89,6 @@ target_link_libraries(DriverAdd ${PROJECT_NAME})
 
 add_executable(DriverRemove ${CMAKE_CURRENT_SOURCE_DIR}/test/DriverRemove.cpp)
 target_link_libraries(DriverRemove ${PROJECT_NAME})
+
+add_executable(HVCPConfig ${CMAKE_CURRENT_SOURCE_DIR}/test/HVCPConfig.cpp)
+target_link_libraries(HVCPConfig ${PROJECT_NAME})

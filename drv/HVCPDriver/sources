@@ -33,6 +33,7 @@ SOURCES=\
     driver.cpp                  \
     device.cpp                  \
     queue.cpp                   \
+    hub.cpp                     \
     ringbuffer.cpp
 
 MSC_WARNING_LEVEL=/W4 /WX
@@ -56,5 +57,4 @@ RUN_WPP= $(SOURCES) -dll -scan:internal.h
 
 
 TARGET_DESTINATION=wudf
-
 

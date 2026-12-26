@@ -11,6 +11,11 @@ BOOL WINAPI DllMain(HINSTANCE ModuleHandle,DWORD Reason,PVOID)
     if (DLL_PROCESS_ATTACH == Reason)
     {
         //
+        // Prepare the process-local lock used for the CMyHub singleton.
+        //
+        CMyHub::ProcessAttach();
+
+        //
         // Initialize tracing.
         //
 
@@ -24,6 +29,14 @@ BOOL WINAPI DllMain(HINSTANCE ModuleHandle,DWORD Reason,PVOID)
         //
 
         WPP_CLEANUP();
+
+        //
+        // Intentionally does not destroy the hub/unmap shared memory inside
+        // DllMain (loader lock): workers may still be winding down on an
+        // abnormal detach. Normal OnCleanup paths stop workers and remove
+        // port/member entries; process teardown lets the OS reclaim the rest.
+        //
+        CMyHub::ProcessDetach();
     }
 
     return TRUE;
@@ -76,4 +89,3 @@ HRESULT STDAPICALLTYPE DllGetClassObject(__in REFCLSID ClassId,__in REFIID Inter
 
     return hr;
 }
-

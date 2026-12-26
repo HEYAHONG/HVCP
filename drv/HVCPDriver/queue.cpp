@@ -1,4 +1,35 @@
 #include "internal.h"
+
+CMyQueueHandle::CMyQueueHandle(__in CMyDevice *pDevice,__in ULONG ProcessId,__in IWDFIoQueue *pReadQueue) :
+    m_ProcessId(ProcessId),
+    m_OpenCount(0),
+    m_SharedSlot(0),
+    m_SharedGeneration(0),
+    m_Device(pDevice),
+    m_FxReadQueue(pReadQueue),
+    m_Removed(FALSE)
+{
+    if (m_Device != NULL)
+    {
+        m_Device->AddRef();
+    }
+}
+
+CMyQueueHandle::~CMyQueueHandle(VOID)
+{
+    if (m_FxReadQueue != NULL)
+    {
+        m_FxReadQueue->Release();
+        m_FxReadQueue = NULL;
+    }
+
+    if (m_Device != NULL)
+    {
+        m_Device->Release();
+        m_Device = NULL;
+    }
+}
+
 CMyQueue::~CMyQueue(VOID)
 {
     WUDF_TEST_DRIVER_ASSERT(m_Device);
@@ -36,16 +67,6 @@ HRESULT CMyQueue::Initialize(__in IWDFDevice *FxDevice)
     IUnknown *unknown = NULL;
     HRESULT hr;
 
-    for(int i=0; i<sizeof(Handle)/sizeof(Handle[0]); i++)
-    {
-        hr = Handle[i].Initialize();
-
-        if (FAILED(hr))
-        {
-            goto Exit;
-        }
-    }
-
     unknown = QueryIUnknown();
 
     //
@@ -70,30 +91,6 @@ HRESULT CMyQueue::Initialize(__in IWDFDevice *FxDevice)
 
     fxQueue->Release();
 
-    //
-    // Create a manual queue to hold pending read requests. By keeping
-    // them in the queue, framework takes care of cancelling them if the app
-    // exits
-    //
-
-    {
-        hr = FxDevice->CreateIoQueue(NULL,
-                                     FALSE,
-                                     WdfIoQueueDispatchManual,
-                                     TRUE,
-                                     FALSE,
-                                     &fxQueue);
-    }
-
-    if (FAILED(hr))
-    {
-        goto Exit;
-    }
-
-    m_FxReadQueue = fxQueue;
-
-    fxQueue->Release();
-
 Exit:
     SAFE_RELEASE(unknown);
     return hr;
@@ -103,12 +100,7 @@ HRESULT STDMETHODCALLTYPE CMyQueue::QueryInterface(__in REFIID InterfaceId,__out
 {
     HRESULT hr;
 
-    if (IsEqualIID(InterfaceId, __uuidof(IFileCallbackCleanup)))
-    {
-        *Object = QueryIFileCallbackCleanup();
-        hr = S_OK;
-    }
-    else if (IsEqualIID(InterfaceId, __uuidof(IQueueCallbackCreate)))
+    if (IsEqualIID(InterfaceId, __uuidof(IQueueCallbackCreate)))
     {
         *Object = QueryIQueueCallbackCreate();
         hr = S_OK;
@@ -142,6 +134,49 @@ VOID STDMETHODCALLTYPE CMyQueue::OnCreateFile( __in IWDFIoQueue   *pWdfQueue,__i
     WUDF_TEST_DRIVER_ASSERT(pWDFRequest);
     WUDF_TEST_DRIVER_ASSERT(pWdfFileObject);
     HRESULT hr = S_OK;
+    ULONG ProcessId = pWDFRequest->GetRequestorProcessId();
+    CMyQueueHandle *pMember = NULL;
+    PHVCP_FILE_CONTEXT pFileContext = NULL;
+
+    //
+    // Find/create the (CMyDevice*, PID) member. Another open increments its count.
+    //
+    hr = CMyHub::Instance()->OpenHandle(m_Device, ProcessId, &pMember);
+
+    if (SUCCEEDED(hr))
+    {
+        pFileContext = new HVCP_FILE_CONTEXT;
+
+        if (pFileContext == NULL)
+        {
+            hr = E_OUTOFMEMORY;
+        }
+        else
+        {
+            pFileContext->ProcessId = ProcessId;
+
+            //
+            // Store the cleanup PID context on the file object for the
+            // device-level file cleanup handler.
+            //
+            hr = pWdfFileObject->AssignContext(NULL, pFileContext);
+
+            if (FAILED(hr))
+            {
+                delete pFileContext;
+                pFileContext = NULL;
+            }
+        }
+
+        if (FAILED(hr))
+        {
+            CMyHub::Instance()->CloseHandle(m_Device, ProcessId);
+        }
+
+        pMember->Release();
+        pMember = NULL;
+    }
+
     pWDFRequest->Complete(hr);
 }
 
@@ -160,8 +195,113 @@ VOID STDMETHODCALLTYPE CMyQueue::OnDeviceIoControl(__in IWDFIoQueue *pWdfQueue,_
     WUDF_TEST_DRIVER_ASSERT(pWdfRequest);
     WUDF_TEST_DRIVER_ASSERT(m_Device);
 
-    switch (ControlCode)
+    //
+    // Hold the hub lock only while the switch touches legacy serial state or
+    // shared configuration. Release it before copying out/releasing memory or
+    // completing the request.
+    //
     {
+        CMyHubLock hubLock;
+
+        switch (ControlCode)
+        {
+    case IOCTL_HVCP_GET_CONFIG:
+    {
+        HVCP_CONFIG config;
+
+        if (OutputBufferSizeInBytes < sizeof(HVCP_CONFIG))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_BAD_LENGTH);
+            break;
+        }
+
+        pWdfRequest->GetOutputMemory(&outputMemory);
+
+        if (outputMemory == NULL)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
+
+        ZeroMemory(&config, sizeof(config));
+
+        hr = CMyHub::Instance()->GetConfig(m_Device, &config.Group, &config.MultipleOpen);
+
+        if (FAILED(hr))
+        {
+            break;
+        }
+
+        config.Size = sizeof(HVCP_CONFIG);
+
+        hr = outputMemory->CopyFromBuffer(0,
+                                          (void*) &config,
+                                          sizeof(HVCP_CONFIG));
+
+        if (SUCCEEDED(hr))
+        {
+            reqCompletionInfo = sizeof(HVCP_CONFIG);
+        }
+
+        break;
+    }
+    case IOCTL_HVCP_SET_CONFIG:
+    {
+        HVCP_CONFIG_SET config;
+
+        if (InputBufferSizeInBytes < sizeof(HVCP_CONFIG_SET))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_BAD_LENGTH);
+            break;
+        }
+
+        pWdfRequest->GetInputMemory(&inputMemory);
+
+        if (inputMemory == NULL)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
+
+        ZeroMemory(&config, sizeof(config));
+
+        hr = inputMemory->CopyToBuffer(0,
+                                       (void*) &config,
+                                       sizeof(HVCP_CONFIG_SET));
+
+        if (FAILED(hr))
+        {
+            break;
+        }
+
+        if (config.Size != sizeof(HVCP_CONFIG_SET))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+            break;
+        }
+
+        if ((config.Flags == 0) ||
+                ((config.Flags & ~(HVCP_CONFIG_SET_GROUP | HVCP_CONFIG_SET_MULTIPLE_OPEN)) != 0))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+            break;
+        }
+
+        if (((config.Flags & HVCP_CONFIG_SET_MULTIPLE_OPEN) != 0) &&
+                (config.MultipleOpen != TRUE) &&
+                (config.MultipleOpen != FALSE))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+            break;
+        }
+
+        hr = CMyHub::Instance()->SetConfig(m_Device,
+                                           config.Flags,
+                                           config.Group,
+                                           config.MultipleOpen);
+        reqCompletionInfo = 0;
+        break;
+    }
     case IOCTL_SERIAL_SET_BAUD_RATE:
     {
         //
@@ -629,6 +769,7 @@ VOID STDMETHODCALLTYPE CMyQueue::OnDeviceIoControl(__in IWDFIoQueue *pWdfQueue,_
         break;
     }
 
+        }
     }
 
     //
@@ -654,140 +795,71 @@ VOID STDMETHODCALLTYPE CMyQueue::OnDeviceIoControl(__in IWDFIoQueue *pWdfQueue,_
 
 VOID STDMETHODCALLTYPE CMyQueue::OnWrite(__in IWDFIoQueue *pWdfQueue,__in IWDFIoRequest *pWdfRequest,__in SIZE_T BytesToWrite)
 {
-    IWDFMemory* pRequestMemory = NULL;
-    IWDFIoRequest* pSavedRequest = NULL;
-    SIZE_T savedRequestBufferSize = 0;
+    IWDFMemory *pRequestMemory = NULL;
+    CMyQueueHandle *pMember = NULL;
     HRESULT hr = S_OK;
 
     UNREFERENCED_PARAMETER(pWdfQueue);
 
-    CMyQueueHandle *handle=GetHandleByPid(pWdfRequest->GetRequestorProcessId());
+    pMember = CMyHub::Instance()->FindMember(m_Device, pWdfRequest->GetRequestorProcessId());
 
-    if(handle==NULL)
+    if (pMember == NULL)
     {
-        pWdfRequest->Complete(E_FAIL);
-        goto Exit;
+        pWdfRequest->Complete(HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
+        return;
     }
-
-
-    //
-    // Get memory object
-    //
 
     pWdfRequest->GetInputMemory(&pRequestMemory);
 
-    //
-    // Process input
-    //
-
-    ProcessWriteBytes((PUCHAR)pRequestMemory->GetDataBuffer(NULL), BytesToWrite,pWdfRequest->GetRequestorProcessId());
-
-    //
-    // Release memory object and complete request
-    //
-    SAFE_RELEASE(pRequestMemory);
-    pWdfRequest->CompleteWithInformation(hr, BytesToWrite);
-
-
-
-    //process read queue
-    while(BytesToWrite > 0)
+    if (pRequestMemory == NULL)
     {
-        //
-        // Continue with the next request, if there is one pending
-        //
-        hr = m_FxReadQueue->RetrieveNextRequest(&pSavedRequest);
-        if ((pSavedRequest == NULL) || (FAILED(hr)))
-        {
-            goto Exit;
-        }
-
-        pSavedRequest->GetReadParameters(&savedRequestBufferSize, NULL, NULL);
-
-        OnRead(m_FxQueue,pSavedRequest,savedRequestBufferSize);
-
-        //
-        // RetrieveNextRequest from a manual queue increments the reference
-        // counter by 1. We need to decrement it, otherwise the request will
-        // not be released and there will be an object leak.
-        //
-        SAFE_RELEASE(pSavedRequest);
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
 
-Exit:
-    return;
+    if (SUCCEEDED(hr))
+    {
+        if (BytesToWrite != 0)
+        {
+            SIZE_T bufferSize = 0;
+            PBYTE pBuffer = (PBYTE)pRequestMemory->GetDataBuffer(&bufferSize);
+
+            if ((pBuffer == NULL) || (bufferSize < BytesToWrite))
+            {
+                hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            else
+            {
+                hr = CMyHub::Instance()->RouteWrite(pMember, pBuffer, BytesToWrite);
+            }
+        }
+    }
+
+    SAFE_RELEASE(pRequestMemory);
+    pMember->Release();
+
+    pWdfRequest->CompleteWithInformation(hr, SUCCEEDED(hr) ? BytesToWrite : 0);
 }
 
 VOID STDMETHODCALLTYPE CMyQueue::OnRead(__in IWDFIoQueue *pWdfQueue,__in IWDFIoRequest *pWdfRequest,__in SIZE_T SizeInBytes)
 {
-    IWDFMemory* pRequestMemory = NULL;
-    SIZE_T BytesCopied = 0;
-    HRESULT     hr;
+    CMyQueueHandle *pMember = NULL;
 
     UNREFERENCED_PARAMETER(pWdfQueue);
+    UNREFERENCED_PARAMETER(SizeInBytes);
 
-    CMyQueueHandle *handle=GetHandleByPid(pWdfRequest->GetRequestorProcessId());
+    pMember = CMyHub::Instance()->FindMember(m_Device, pWdfRequest->GetRequestorProcessId());
 
-    if(handle==NULL)
+    if (pMember == NULL)
     {
-        pWdfRequest->Complete(E_FAIL);
-        goto Exit;
+        pWdfRequest->Complete(HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
+        return;
     }
 
     //
-    // Get memory object
+    // Queue the read on this member's own read queue; the port worker completes
+    // it from the member's shared ring.
     //
-    pWdfRequest->GetOutputMemory(&pRequestMemory);
+    CMyHub::Instance()->QueueRead(pMember, pWdfRequest);
 
-    hr = handle->m_RingBuffer.Read((PBYTE)pRequestMemory->GetDataBuffer(NULL),SizeInBytes,&BytesCopied);
-    handle->last_read=time(NULL);
-
-    //
-    // Release memory object.
-    //
-    SAFE_RELEASE(pRequestMemory);
-
-    if (FAILED(hr))
-    {
-        //
-        // Error reading buffer
-        //
-        pWdfRequest->Complete(hr);
-        goto Exit;
-    }
-
-
-    pWdfRequest->CompleteWithInformation(hr, BytesCopied);
-
-
-Exit:
-    return;
-}
-
-VOID STDMETHODCALLTYPE CMyQueue::OnCleanupFile(__in IWDFFile *pWdfFileObject)
-{
-    WUDF_TEST_DRIVER_ASSERT(pWdfFileObject);
-}
-
-VOID CMyQueue::ProcessWriteBytes(__in_bcount(Length) PUCHAR Characters,__in SIZE_T Length,__in ULONG pid)
-{
-
-    UCHAR currentCharacter;
-    while (Length != 0)
-    {
-
-        currentCharacter = *(Characters++);
-        Length--;
-
-        for(int i=0; i<sizeof(Handle)/sizeof(Handle[0]); i++)
-        {
-            if(Handle[i].pid !=pid)
-            {
-                Handle[i].m_RingBuffer.Write(&currentCharacter, sizeof(currentCharacter));
-            }
-        }
-
-
-    }
-    return;
+    pMember->Release();
 }

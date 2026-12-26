@@ -133,9 +133,100 @@ static bool HVCP_IsHVCPPort(const char * device)
     return ret;
 }
 
+static HANDLE HVCP_OpenConfigDevice(const char *device)
+{
+    if(device==NULL || device[0]=='\0' || strlen(device) > 8)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    if(!HVCP_IsHVCPPort(device))
+    {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    char com_path[32]="\\\\.\\";
+    if(device[0]=='\\')
+    {
+        strcpy(com_path,device);
+    }
+    else
+    {
+        strcat(com_path,device);
+    }
+    return CreateFileA(com_path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+}
+
 int HVCP_Exists(const char *device)
 {
     return HVCP_IsHVCPPort(device)?0:-1;
+}
+
+int HVCP_GetConfig(const char *device,HVCP_CONFIG *config)
+{
+    if(config==NULL)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    HANDLE handle=HVCP_OpenConfigDevice(device);
+    if(handle==INVALID_HANDLE_VALUE)
+    {
+        return -1;
+    }
+    HVCP_CONFIG result;
+    memset(&result,0,sizeof(result));
+    result.Size=sizeof(HVCP_CONFIG);
+    DWORD bytes=0;
+    BOOL success=DeviceIoControl(handle,IOCTL_HVCP_GET_CONFIG,NULL,0,&result,sizeof(result),&bytes,NULL);
+    DWORD error=GetLastError();
+    CloseHandle(handle);
+    if(!success)
+    {
+        SetLastError(error);
+        return -1;
+    }
+    if(bytes!=sizeof(HVCP_CONFIG))
+    {
+        SetLastError(ERROR_BAD_LENGTH);
+        return -1;
+    }
+    if(result.Size!=sizeof(HVCP_CONFIG) || (result.MultipleOpen!=TRUE && result.MultipleOpen!=FALSE))
+    {
+        SetLastError(ERROR_INVALID_DATA);
+        return -1;
+    }
+    *config=result;
+    return 0;
+}
+
+int HVCP_SetConfig(const char *device,const HVCP_CONFIG_SET *config)
+{
+    if(config==NULL)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    HANDLE handle=HVCP_OpenConfigDevice(device);
+    if(handle==INVALID_HANDLE_VALUE)
+    {
+        return -1;
+    }
+    DWORD bytes=0;
+    BOOL success=DeviceIoControl(handle,IOCTL_HVCP_SET_CONFIG,(LPVOID)config,sizeof(HVCP_CONFIG_SET),NULL,0,&bytes,NULL);
+    DWORD error=GetLastError();
+    CloseHandle(handle);
+    if(!success)
+    {
+        SetLastError(error);
+        return -1;
+    }
+    if(bytes!=0)
+    {
+        SetLastError(ERROR_BAD_LENGTH);
+        return -1;
+    }
+    return 0;
 }
 
 size_t HVCP_Write(const char *device,const void *buffer,size_t length)

@@ -6,6 +6,8 @@
  * Copyright: HYH (hyhsystem.cn)
  * License:   MIT
  **************************************************************/
+#include "HVCPControl.h"
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -29,6 +31,29 @@ void HVCP_Enum(void(*OnEnum)(const char * device,void *usr),void *usr);
  *
  */
 int HVCP_Exists(const char *device);
+
+/** \brief 查询HVCP串口配置。
+ *
+ * 注意:本函数内部临时打开设备,若调用者已持有该串口句柄,可能因同一进程仅允许一个实例而失败。
+ *
+ * \param device const char* 设备名称,注意:设备名称中的字母均需大写。
+ * \param config HVCP_CONFIG* 输出的配置,调用前无需初始化,失败时保持不变。
+ * \return int 0=成功，-1=失败(GetLastError()返回Win32错误码)
+ *
+ */
+int HVCP_GetConfig(const char *device,HVCP_CONFIG *config);
+
+/** \brief 设置HVCP串口配置,支持通过Flags只修改部分字段。
+ *
+ * 注意:本函数内部临时打开设备,若调用者已持有该串口句柄,可能因同一进程仅允许一个实例而失败。
+ * config的Size必须为sizeof(HVCP_CONFIG_SET);Flags为HVCP_CONFIG_SET_GROUP与/或HVCP_CONFIG_SET_MULTIPLE_OPEN。
+ *
+ * \param device const char* 设备名称,注意:设备名称中的字母均需大写。
+ * \param config const HVCP_CONFIG_SET* 配置及要修改字段的标志。
+ * \return int 0=成功，-1=失败(GetLastError()返回Win32错误码)
+ *
+ */
+int HVCP_SetConfig(const char *device,const HVCP_CONFIG_SET *config);
 
 /** \brief 写入HVCP数据。
  *

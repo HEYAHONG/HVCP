@@ -44,7 +44,12 @@ HRESULT CMyDevice::Initialize(__in IWDFDriver           * FxDriver,__in IWDFDevi
     // Configure things like the locking model before we go to create our
     // partner device.
     //
-    FxDeviceInit->SetLockingConstraint(WdfDeviceLevel);
+    //
+    // Use CMyHub's global lock for all shared state (including rings/read queues
+    // of other devices). The framework no longer serializes callbacks per device,
+    // avoiding a cross-device lock order inversion.
+    //
+    FxDeviceInit->SetLockingConstraint(None);
 
     //
     // Create a new FX device object and assign the new callback object to
@@ -80,6 +85,12 @@ HRESULT CMyDevice::Initialize(__in IWDFDriver           * FxDriver,__in IWDFDevi
         //
 
         fxDevice->Release();
+
+        //
+        // Register device cleanup (IObjectCleanup) so the hub unregisters members
+        // when the device is removed. The framework does not add a reference.
+        //
+        hr = m_FxDevice->AssignContext(this, NULL);
     }
 
     return hr;
@@ -266,6 +277,25 @@ HRESULT CMyDevice::Configure(VOID)
 
     defaultQueue->Release();
 
+    //
+    // Device is ready: register its port/event in the shared routing table
+    // and start the worker that drains this port's shared member rings.
+    //
+    hr = CMyHub::Instance()->RegisterDevice(this);
+
+    if (FAILED(hr))
+    {
+        goto Exit;
+    }
+
+    hr = StartWorker();
+
+    if (FAILED(hr))
+    {
+        CMyHub::Instance()->UnregisterDevice(this);
+        goto Exit;
+    }
+
 
 Exit:
 
@@ -302,6 +332,11 @@ HRESULT CMyDevice::QueryInterface(__in REFIID InterfaceId,__out PVOID *Object)
         *Object = QueryIObjectCleanup();
         hr = S_OK;
     }
+    else if(IsEqualIID(InterfaceId, __uuidof(IFileCallbackCleanup)))
+    {
+        *Object = QueryIFileCallbackCleanup();
+        hr = S_OK;
+    }
     else
     {
         hr = CUnknown::QueryInterface(InterfaceId, Object);
@@ -314,12 +349,166 @@ VOID CMyDevice::OnCleanup(IWDFObject*  pWdfObject)
 {
     UNREFERENCED_PARAMETER(pWdfObject);
 
+    //
+    // Keep this object alive while unregistering from the hub.
+    //
+    AddRef();
+
+    //
+    // Stop the port worker first so no callback can use the shared state after
+    // the port/member entries are removed.
+    //
+    StopWorker();
+
+    //
+    // Remove this serial port and all its members from the hub (idempotent).
+    //
+    CMyHub::Instance()->UnregisterDevice(this);
+
     if ((m_CreatedLegacyHardwareKey == TRUE) &&
             (m_LegacyHardwarePropertyStore != NULL))
     {
         m_LegacyHardwarePropertyStore->DeleteNamedValue(m_PdoName);
         SAFE_RELEASE(m_LegacyHardwarePropertyStore);
         delete[] m_PdoName;
+        m_PdoName = NULL;
+    }
+
+    m_CreatedLegacyHardwareKey = FALSE;
+
+    Release();
+}
+
+VOID STDMETHODCALLTYPE CMyDevice::OnCleanupFile(__in IWDFFile *pWdfFileObject)
+{
+    PVOID pContext = NULL;
+
+    WUDF_TEST_DRIVER_ASSERT(pWdfFileObject);
+
+    if (pWdfFileObject == NULL)
+    {
+        return;
+    }
+
+    //
+    // IFileCallbackCleanup is registered on the device callback object handed
+    // to IWDFDriver::CreateDevice (this object), not on a queue callback.
+    //
+    if (SUCCEEDED(pWdfFileObject->RetrieveContext(&pContext)) && (pContext != NULL))
+    {
+        PHVCP_FILE_CONTEXT pFileContext = (PHVCP_FILE_CONTEXT)pContext;
+        ULONG ProcessId = pFileContext->ProcessId;
+
+        //
+        // Clear and free the context first so a repeated cleanup cannot decrement twice.
+        //
+        pWdfFileObject->AssignContext(NULL, NULL);
+
+        delete pFileContext;
+
+        //
+        // Decrement the open count; the last handle cleanup removes the member.
+        //
+        CMyHub::Instance()->CloseHandle(this, ProcessId);
+    }
+}
+
+DWORD WINAPI CMyDevice::WorkerThreadProc(__in PVOID pContext)
+{
+    CMyDevice *pDevice = (CMyDevice *)pContext;
+    HANDLE waits[2];
+    DWORD wait;
+
+    //
+    // Stop is index 0: WaitForMultipleObjects returns the lowest signaled
+    // index, so an already-requested stop wins over a continuously signaled
+    // auto-reset port event.
+    //
+    waits[0] = pDevice->m_hStopEvent;
+    waits[1] = pDevice->m_hPortEvent;
+
+    for (;;)
+    {
+        wait = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+
+        if (wait == (WAIT_OBJECT_0 + 1))
+        {
+            CMyHub::Instance()->DeliverForDevice(pDevice);
+        }
+        else
+        {
+            //
+            // WAIT_OBJECT_0 is the stop event; WAIT_FAILED or an unexpected
+            // result also ends the worker.
+            //
+            break;
+        }
+    }
+
+    //
+    // Balance the reference taken by StartWorker before CreateThread.
+    //
+    pDevice->Release();
+
+    return 0;
+}
+
+HRESULT CMyDevice::StartWorker(VOID)
+{
+    HRESULT hr = S_OK;
+    DWORD error;
+
+    if (m_hWorkerThread != NULL)
+    {
+        return S_OK;
+    }
+
+    m_hStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+    if (m_hStopEvent == NULL)
+    {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    AddRef();
+
+    m_hWorkerThread = CreateThread(NULL,
+                                   0,
+                                   WorkerThreadProc,
+                                   this,
+                                   0,
+                                   NULL);
+
+    if (m_hWorkerThread == NULL)
+    {
+        error = GetLastError();
+        Release();
+        CloseHandle(m_hStopEvent);
+        m_hStopEvent = NULL;
+        return HRESULT_FROM_WIN32(error);
+    }
+
+    return hr;
+}
+
+VOID CMyDevice::StopWorker(VOID)
+{
+    if (m_hWorkerThread != NULL)
+    {
+        if (m_hStopEvent != NULL)
+        {
+            SetEvent(m_hStopEvent);
+        }
+
+        WaitForSingleObject(m_hWorkerThread, INFINITE);
+        CloseHandle(m_hWorkerThread);
+        m_hWorkerThread = NULL;
+    }
+
+    if (m_hStopEvent != NULL)
+    {
+        CloseHandle(m_hStopEvent);
+        m_hStopEvent = NULL;
     }
 }
 
