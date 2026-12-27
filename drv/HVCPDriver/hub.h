@@ -5,6 +5,11 @@
 
 class CMyQueueHandle;
 
+#define HVCP_SERIAL_VALID_WAIT_MASK (SERIAL_EV_RXCHAR | SERIAL_EV_RXFLAG | \
+    SERIAL_EV_TXEMPTY | SERIAL_EV_CTS | SERIAL_EV_DSR | SERIAL_EV_RLSD | \
+    SERIAL_EV_BREAK | SERIAL_EV_ERR | SERIAL_EV_RING | SERIAL_EV_PERR | \
+    SERIAL_EV_RX80FULL | SERIAL_EV_EVENT1 | SERIAL_EV_EVENT2)
+
 //
 // Local member/mailbox context plus the cross-WUDFHost routing table.
 //
@@ -160,6 +165,31 @@ public:
     HRESULT GetConfig(__in CMyDevice *pDevice,__out PULONG pGroup,__out PBOOL pMultipleOpen);
 
     HRESULT SetConfig(__in CMyDevice *pDevice,__in ULONG Flags,__in ULONG Group,__in BOOL MultipleOpen);
+
+    HRESULT QueueWaitRequest(__in CMyQueueHandle *pMember,
+                             __in IWDFIoRequest *pRequest,
+                             __out PULONG pEvents,
+                             __out PBOOL pPending);
+
+    HRESULT SetSerialWaitMask(__in CMyQueueHandle *pMember,
+                              __in ULONG NewMask,
+                              __out IWDFIoRequest **ppOldWait);
+
+    HRESULT GetSerialWaitMask(__in CMyQueueHandle *pMember,
+                              __out PULONG pMask);
+
+    HRESULT QueryCommStatus(__in CMyQueueHandle *pMember,
+                            __out PSERIAL_STATUS pStatus);
+
+    HRESULT PurgeMember(__in CMyQueueHandle *pMember,
+                        __in ULONG Mask);
+
+    VOID AbortReads(__in CMyQueueHandle *pMember);
+
+    VOID NotifyTxEmpty(__in CMyQueueHandle *pSender);
+
+    static VOID CompleteWaitRequest(__in IWDFIoRequest *pRequest,
+                                    __in ULONG Events);
 };
 
 

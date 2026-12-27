@@ -1,6 +1,7 @@
 #pragma once
 #include "initguid.h"
 #include "serial.h"
+#include "shared.h"
 
 DEFINE_GUID(GUID_DEVINTERFACE_MODEM,0x2c7089aa, 0x2e0e,0x11d1,0xb1, 0x14, 0x00, 0xc0, 0x4f, 0xc2, 0xaa, 0xe4);
 
@@ -26,6 +27,10 @@ private:
     UCHAR m_ValidDataMask;
 
     SERIAL_TIMEOUTS m_Timeouts;
+
+    SERIAL_CHARS m_Chars;
+
+    SERIAL_HANDFLOW m_HandFlow;
 
     BOOL m_CreatedLegacyHardwareKey;
 
@@ -71,6 +76,14 @@ private:
         m_hWorkerThread(NULL)
     {
         ZeroMemory(&m_Timeouts, sizeof(SERIAL_TIMEOUTS));
+        ZeroMemory(&m_Chars, sizeof(SERIAL_CHARS));
+        m_Chars.XonChar = 0x11;
+        m_Chars.XoffChar = 0x13;
+        ZeroMemory(&m_HandFlow, sizeof(SERIAL_HANDFLOW));
+        m_HandFlow.ControlHandShake = SERIAL_DTR_CONTROL;
+        m_HandFlow.FlowReplace = SERIAL_RTS_CONTROL;
+        m_HandFlow.XonLimit = HVCP_SHARED_RING_SIZE / 2;
+        m_HandFlow.XoffLimit = HVCP_SHARED_RING_SIZE / 8;
     }
 
     HRESULT Initialize(__in IWDFDriver *FxDriver,__in IWDFDeviceInitialize *FxDeviceInit);
@@ -158,6 +171,26 @@ public:
     VOID GetTimeouts(__out SERIAL_TIMEOUTS *Timeouts)
     {
         *Timeouts = m_Timeouts;;
+    }
+
+    VOID GetChars(__out SERIAL_CHARS *Chars)
+    {
+        *Chars = m_Chars;
+    }
+
+    VOID SetChars(__in SERIAL_CHARS Chars)
+    {
+        m_Chars = Chars;
+    }
+
+    VOID GetHandFlow(__out SERIAL_HANDFLOW *HandFlow)
+    {
+        *HandFlow = m_HandFlow;
+    }
+
+    VOID SetHandFlow(__in SERIAL_HANDFLOW HandFlow)
+    {
+        m_HandFlow = HandFlow;
     }
 
     IWDFDevice * GetFxDevice(VOID)

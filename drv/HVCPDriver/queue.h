@@ -39,9 +39,15 @@ public:
 
     IWDFIoQueue *m_FxReadQueue;
 
+    IWDFIoQueue *m_FxWaitQueue;
+
+    ULONG       m_WaitMask;
+
+    ULONG       m_HistoryMask;
+
     BOOL        m_Removed;
 
-    CMyQueueHandle(__in CMyDevice *pDevice,__in ULONG ProcessId,__in IWDFIoQueue *pReadQueue);
+    CMyQueueHandle(__in CMyDevice *pDevice,__in ULONG ProcessId,__in IWDFIoQueue *pReadQueue,__in IWDFIoQueue *pWaitQueue);
 
     virtual ~CMyQueueHandle(VOID);
 

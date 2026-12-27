@@ -50,6 +50,24 @@ static PLIST_ENTRY HubListRemoveHead(__in PLIST_ENTRY pHead)
     return pEntry;
 }
 
+static VOID HubPurgeMemberQueues(__in CMyQueueHandle *pMember)
+{
+    if (pMember == NULL)
+    {
+        return;
+    }
+
+    if (pMember->m_FxWaitQueue != NULL)
+    {
+        pMember->m_FxWaitQueue->PurgeSynchronously();
+    }
+
+    if (pMember->m_FxReadQueue != NULL)
+    {
+        pMember->m_FxReadQueue->PurgeSynchronously();
+    }
+}
+
 
 //
 // Shared ring buffer helpers. Offsets (not pointers) are stored so every host
@@ -797,6 +815,7 @@ VOID CMyHub::UnregisterDevice(__in CMyDevice *pDevice)
         PLIST_ENTRY pRemoved = HubListRemoveHead(&removedMembers);
         CMyQueueHandle *pMember = CONTAINING_RECORD(pRemoved, CMyQueueHandle, m_ListEntry);
 
+        HubPurgeMemberQueues(pMember);
         pMember->Release();
     }
 
@@ -882,7 +901,9 @@ HRESULT CMyHub::OpenHandle(__in CMyDevice *pDevice,__in ULONG ProcessId,__out CM
 {
     HRESULT hr = S_OK;
     CMyQueueHandle *pMember = NULL;
+    CMyQueueHandle *pFailedMember = NULL;
     IWDFIoQueue *pReadQueue = NULL;
+    IWDFIoQueue *pWaitQueue = NULL;
     ULONG sharedSlot = 0;
     ULONGLONG generation = 0;
     PHVCP_SHARED_MEMBER pSharedMember = NULL;
@@ -952,7 +973,20 @@ HRESULT CMyHub::OpenHandle(__in CMyDevice *pDevice,__in ULONG ProcessId,__out CM
         goto Exit;
     }
 
-    pMember = new CMyQueueHandle(pDevice, ProcessId, pReadQueue);
+    hr = pDevice->GetFxDevice()->CreateIoQueue(NULL,
+            FALSE,
+            WdfIoQueueDispatchManual,
+            TRUE,
+            FALSE,
+            &pWaitQueue);
+
+    if (FAILED(hr))
+    {
+        pWaitQueue = NULL;
+        goto Exit;
+    }
+
+    pMember = new CMyQueueHandle(pDevice, ProcessId, pReadQueue, pWaitQueue);
 
     if (pMember == NULL)
     {
@@ -961,15 +995,16 @@ HRESULT CMyHub::OpenHandle(__in CMyDevice *pDevice,__in ULONG ProcessId,__out CM
     }
 
     //
-    // The read queue reference is now owned by pMember.
+    // The read and wait queue references are now owned by pMember.
     //
     pReadQueue = NULL;
+    pWaitQueue = NULL;
 
     hr = pMember->Initialize();
 
     if (FAILED(hr))
     {
-        pMember->Release();
+        pFailedMember = pMember;
         pMember = NULL;
         goto Exit;
     }
@@ -1000,9 +1035,20 @@ Exit:
 
     Unlock();
 
+    if (pFailedMember != NULL)
+    {
+        pFailedMember->Release();
+        pFailedMember = NULL;
+    }
+
     if (pReadQueue != NULL)
     {
         pReadQueue->Release();
+    }
+
+    if (pWaitQueue != NULL)
+    {
+        pWaitQueue->Release();
     }
 
     return hr;
@@ -1041,8 +1087,10 @@ VOID CMyHub::CloseHandle(__in CMyDevice *pDevice,__in ULONG ProcessId)
     if (bRemove != FALSE)
     {
         //
-        // Release the member-list ref; in-flight refs keep the object alive.
+        // Cancel queued wait/read requests outside the hub lock, then release
+        // the member-list ref; in-flight refs keep the object alive.
         //
+        HubPurgeMemberQueues(pMember);
         pMember->Release();
     }
 }
@@ -1341,10 +1389,12 @@ VOID CMyHub::DeliverForHandle(__in CMyQueueHandle *pMember)
 
     for (;;)
     {
-        IWDFIoRequest *pRequest = NULL;
+        IWDFIoRequest *pWaitRequest = NULL;
+        IWDFIoRequest *pReadRequest = NULL;
         IWDFMemory *pMemory = NULL;
         PHVCP_SHARED_MEMBER pSharedMember = NULL;
         ULONG availableData = 0;
+        ULONG waitEvents = 0;
         SIZE_T requestSize = 0;
         ULONG bytesRead = 0;
         HRESULT hr = S_OK;
@@ -1381,42 +1431,82 @@ VOID CMyHub::DeliverForHandle(__in CMyQueueHandle *pMember)
 
         availableData = SharedRingUsed(&pSharedMember->Ring);
 
+        //
+        // Record RXCHAR before delivering reads so the event is not lost if
+        // the data is consumed in the same pass.
+        //
+        if ((availableData > 0) &&
+                ((pMember->m_WaitMask & SERIAL_EV_RXCHAR) != 0))
+        {
+            pMember->m_HistoryMask |= SERIAL_EV_RXCHAR;
+        }
+
+        waitEvents = pMember->m_HistoryMask & pMember->m_WaitMask;
+
+        if (waitEvents != 0)
+        {
+            hrQueue = pMember->m_FxWaitQueue->RetrieveNextRequest(&pWaitRequest);
+
+            if (FAILED(hrQueue) || (pWaitRequest == NULL))
+            {
+                if (pWaitRequest != NULL)
+                {
+                    Unlock();
+                    pWaitRequest->Release();
+                    pWaitRequest = NULL;
+                    continue;
+                }
+            }
+            else
+            {
+                pMember->m_HistoryMask = 0;
+            }
+        }
+
+        if (pWaitRequest != NULL)
+        {
+            Unlock();
+            CompleteWaitRequest(pWaitRequest, waitEvents);
+            continue;
+        }
+
         if (availableData == 0)
         {
             Unlock();
             break;
         }
 
-        hrQueue = pMember->m_FxReadQueue->RetrieveNextRequest(&pRequest);
+        hrQueue = pMember->m_FxReadQueue->RetrieveNextRequest(&pReadRequest);
 
-        if (FAILED(hrQueue) || (pRequest == NULL))
+        if (FAILED(hrQueue) || (pReadRequest == NULL))
         {
-            if (pRequest != NULL)
+            Unlock();
+
+            if (pReadRequest != NULL)
             {
-                pRequest->Release();
+                pReadRequest->Release();
             }
 
-            Unlock();
             break;
         }
 
-        pRequest->GetReadParameters(&requestSize, NULL, NULL);
+        pReadRequest->GetReadParameters(&requestSize, NULL, NULL);
 
         if (requestSize == 0)
         {
             Unlock();
-            pRequest->CompleteWithInformation(S_OK, 0);
-            pRequest->Release();
+            pReadRequest->CompleteWithInformation(S_OK, 0);
+            pReadRequest->Release();
             continue;
         }
 
-        pRequest->GetOutputMemory(&pMemory);
+        pReadRequest->GetOutputMemory(&pMemory);
 
         if (pMemory == NULL)
         {
             Unlock();
-            pRequest->CompleteWithInformation(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), 0);
-            pRequest->Release();
+            pReadRequest->CompleteWithInformation(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), 0);
+            pReadRequest->Release();
             continue;
         }
 
@@ -1434,14 +1524,408 @@ VOID CMyHub::DeliverForHandle(__in CMyQueueHandle *pMember)
         else
         {
             SharedRingRead(&pSharedMember->Ring, pBuffer, (ULONG)requestSize, &bytesRead);
+
+            if (SharedRingUsed(&pSharedMember->Ring) == 0)
+            {
+                pMember->m_HistoryMask &= ~SERIAL_EV_RXCHAR;
+            }
         }
 
         Unlock();
 
         pMemory->Release();
-        pRequest->CompleteWithInformation(hr, (SIZE_T)bytesRead);
+        pReadRequest->CompleteWithInformation(hr, (SIZE_T)bytesRead);
+        pReadRequest->Release();
+    }
+}
+
+VOID CMyHub::CompleteWaitRequest(__in IWDFIoRequest *pRequest,__in ULONG Events)
+{
+    IWDFMemory *pMemory = NULL;
+    HRESULT hr = S_OK;
+
+    if (pRequest == NULL)
+    {
+        return;
+    }
+
+    pRequest->GetOutputMemory(&pMemory);
+
+    if (pMemory == NULL)
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    else
+    {
+        hr = pMemory->CopyFromBuffer(0,
+                                     (void *) &Events,
+                                     sizeof(ULONG));
+        pMemory->Release();
+        pMemory = NULL;
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        pRequest->CompleteWithInformation(S_OK, sizeof(ULONG));
+    }
+    else
+    {
+        pRequest->CompleteWithInformation(hr, 0);
+    }
+
+    pRequest->Release();
+}
+
+HRESULT CMyHub::QueueWaitRequest(__in CMyQueueHandle *pMember,
+                                 __in IWDFIoRequest *pRequest,
+                                 __out PULONG pEvents,
+                                 __out PBOOL pPending)
+{
+    HRESULT hr = S_OK;
+    PHVCP_SHARED_MEMBER pSharedMember = NULL;
+    ULONG queueCount = 0;
+    ULONG driverCount = 0;
+    ULONG events = 0;
+
+    if (pEvents == NULL)
+    {
+        return E_POINTER;
+    }
+
+    if (pPending == NULL)
+    {
+        return E_POINTER;
+    }
+
+    *pEvents = 0;
+    *pPending = FALSE;
+
+    if ((pMember == NULL) || (pRequest == NULL))
+    {
+        return E_POINTER;
+    }
+
+    Lock();
+
+    pSharedMember = GetSharedMemberLocked(pMember);
+
+    if ((pMember->m_Removed != FALSE) || (pSharedMember == NULL) ||
+            (pMember->m_FxWaitQueue == NULL))
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    }
+    else if (pMember->m_WaitMask == 0)
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+    }
+    else
+    {
+        pMember->m_FxWaitQueue->GetState(&queueCount, &driverCount);
+
+        if ((queueCount != 0) || (driverCount != 0))
+        {
+            //
+            // Only one pending WaitCommEvent per member, matching serial.sys.
+            //
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+        }
+        else
+        {
+            events = pMember->m_HistoryMask & pMember->m_WaitMask;
+
+            if (((pMember->m_WaitMask & SERIAL_EV_RXCHAR) != 0) &&
+                    (SharedRingUsed(&pSharedMember->Ring) > 0))
+            {
+                //
+                // Data is already queued: include RXCHAR with any history.
+                //
+                events |= SERIAL_EV_RXCHAR;
+            }
+
+            if (events != 0)
+            {
+                pMember->m_HistoryMask = 0;
+                *pEvents = events;
+                *pPending = FALSE;
+            }
+            else
+            {
+                hr = pRequest->ForwardToIoQueue(pMember->m_FxWaitQueue);
+
+                if (SUCCEEDED(hr))
+                {
+                    *pPending = TRUE;
+                }
+            }
+        }
+    }
+
+    Unlock();
+
+    return hr;
+}
+
+HRESULT CMyHub::SetSerialWaitMask(__in CMyQueueHandle *pMember,
+                                  __in ULONG NewMask,
+                                  __out IWDFIoRequest **ppOldWait)
+{
+    HRESULT hr = S_OK;
+    HRESULT hrRetrieve = S_OK;
+    PHVCP_SHARED_MEMBER pSharedMember = NULL;
+    IWDFIoRequest *pDiscard = NULL;
+
+    if (ppOldWait == NULL)
+    {
+        return E_POINTER;
+    }
+
+    *ppOldWait = NULL;
+
+    if ((NewMask & ~HVCP_SERIAL_VALID_WAIT_MASK) != 0)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+    }
+
+    if (pMember == NULL)
+    {
+        return E_POINTER;
+    }
+
+    Lock();
+
+    pSharedMember = GetSharedMemberLocked(pMember);
+
+    if ((pMember->m_Removed != FALSE) || (pSharedMember == NULL) ||
+            (pMember->m_FxWaitQueue == NULL))
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    }
+    else
+    {
+        //
+        // Complete any pending wait with event 0 after the caller releases
+        // the hub lock.
+        //
+        hrRetrieve = pMember->m_FxWaitQueue->RetrieveNextRequest(ppOldWait);
+
+        if (FAILED(hrRetrieve) || (*ppOldWait == NULL))
+        {
+            if (*ppOldWait != NULL)
+            {
+                pDiscard = *ppOldWait;
+                *ppOldWait = NULL;
+            }
+        }
+
+        pMember->m_WaitMask = NewMask;
+        pMember->m_HistoryMask &= NewMask;
+    }
+
+    Unlock();
+
+    if (pDiscard != NULL)
+    {
+        pDiscard->Release();
+    }
+
+    return hr;
+}
+
+HRESULT CMyHub::GetSerialWaitMask(__in CMyQueueHandle *pMember,
+                                  __out PULONG pMask)
+{
+    HRESULT hr = S_OK;
+    PHVCP_SHARED_MEMBER pSharedMember = NULL;
+
+    if (pMask == NULL)
+    {
+        return E_POINTER;
+    }
+
+    *pMask = 0;
+
+    if (pMember == NULL)
+    {
+        return E_POINTER;
+    }
+
+    Lock();
+
+    pSharedMember = GetSharedMemberLocked(pMember);
+
+    if ((pMember->m_Removed != FALSE) || (pSharedMember == NULL))
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    }
+    else
+    {
+        *pMask = pMember->m_WaitMask;
+    }
+
+    Unlock();
+
+    return hr;
+}
+
+HRESULT CMyHub::QueryCommStatus(__in CMyQueueHandle *pMember,
+                                __out PSERIAL_STATUS pStatus)
+{
+    HRESULT hr = S_OK;
+    PHVCP_SHARED_MEMBER pSharedMember = NULL;
+
+    if (pStatus == NULL)
+    {
+        return E_POINTER;
+    }
+
+    ZeroMemory(pStatus, sizeof(SERIAL_STATUS));
+
+    if (pMember == NULL)
+    {
+        return E_POINTER;
+    }
+
+    Lock();
+
+    pSharedMember = GetSharedMemberLocked(pMember);
+
+    if ((pMember->m_Removed != FALSE) || (pSharedMember == NULL))
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    }
+    else
+    {
+        pStatus->Errors = 0;
+        pStatus->HoldReasons = 0;
+        pStatus->AmountInInQueue = SharedRingUsed(&pSharedMember->Ring);
+        pStatus->AmountInOutQueue = 0;
+        pStatus->EofReceived = FALSE;
+        pStatus->WaitForImmediate = FALSE;
+    }
+
+    Unlock();
+
+    return hr;
+}
+
+HRESULT CMyHub::PurgeMember(__in CMyQueueHandle *pMember,
+                            __in ULONG Mask)
+{
+    HRESULT hr = S_OK;
+    PHVCP_SHARED_MEMBER pSharedMember = NULL;
+
+    if (pMember == NULL)
+    {
+        return E_POINTER;
+    }
+
+    Lock();
+
+    pSharedMember = GetSharedMemberLocked(pMember);
+
+    if ((pMember->m_Removed != FALSE) || (pSharedMember == NULL))
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    }
+    else
+    {
+        if ((Mask & SERIAL_PURGE_RXCLEAR) != 0)
+        {
+            //
+            // Clear only this member's receive ring; other members and ports
+            // keep their data.
+            //
+            pSharedMember->Ring.Head = pSharedMember->Ring.Tail;
+            pMember->m_HistoryMask &= ~SERIAL_EV_RXCHAR;
+        }
+    }
+
+    Unlock();
+
+    return hr;
+}
+
+VOID CMyHub::AbortReads(__in CMyQueueHandle *pMember)
+{
+    IWDFIoRequest *pRequest = NULL;
+    HRESULT hr = S_OK;
+
+    if (pMember == NULL)
+    {
+        return;
+    }
+
+    for (;;)
+    {
+        pRequest = NULL;
+
+        if ((pMember->m_Device != NULL) &&
+                (pMember->m_Device->m_hStopEvent != NULL) &&
+                (WaitForSingleObject(pMember->m_Device->m_hStopEvent, 0) == WAIT_OBJECT_0))
+        {
+            break;
+        }
+
+        Lock();
+
+        if ((pMember->m_Removed != FALSE) || (pMember->m_FxReadQueue == NULL))
+        {
+            Unlock();
+            break;
+        }
+
+        hr = pMember->m_FxReadQueue->RetrieveNextRequest(&pRequest);
+
+        Unlock();
+
+        if (FAILED(hr) || (pRequest == NULL))
+        {
+            if (pRequest != NULL)
+            {
+                pRequest->Release();
+            }
+
+            break;
+        }
+
+        pRequest->CompleteWithInformation(HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED), 0);
         pRequest->Release();
     }
+}
+
+VOID CMyHub::NotifyTxEmpty(__in CMyQueueHandle *pSender)
+{
+    HANDLE hPortEvent = NULL;
+
+    if (pSender == NULL)
+    {
+        return;
+    }
+
+    Lock();
+
+    if ((pSender->m_Removed == FALSE) &&
+            (GetSharedMemberLocked(pSender) != NULL) &&
+            ((pSender->m_WaitMask & SERIAL_EV_TXEMPTY) != 0))
+    {
+        pSender->m_HistoryMask |= SERIAL_EV_TXEMPTY;
+
+        if (pSender->m_Device != NULL)
+        {
+            hPortEvent = pSender->m_Device->m_hPortEvent;
+        }
+
+        if (hPortEvent != NULL)
+        {
+            //
+            // Signal while holding the lock so device cleanup cannot close the
+            // event handle underneath this call.
+            //
+            SetEvent(hPortEvent);
+        }
+    }
+
+    Unlock();
 }
 
 HRESULT CMyHub::GetConfig(__in CMyDevice *pDevice,__out PULONG pGroup,__out PBOOL pMultipleOpen)

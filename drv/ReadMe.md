@@ -20,11 +20,7 @@ Windows下虚拟串口驱动。
 - [putty](https://github.com/github/putty.git)
 - [Qt](https://www.qt.io)（QSerialPort）
 
-# 不兼容列表
-
-以下表明不可兼容的应用及库:
-
-- SSCOM 5.13.1（BY 大虾丁丁）:可发送数据，不可接收数据。
+- SSCOM 5.13.1（BY 大虾丁丁）
 
 # 目录说明
 
